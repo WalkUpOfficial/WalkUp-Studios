@@ -1,7 +1,7 @@
 import time as tm
 from System32 import file, mpv
 
-def run(name): file.startup(file.Self_dir()+"\\"+name+"Runner.pyw")
+def run(name): file.startup(file.Self_dir()+"\\"+name+"Runner.exe")
 
 # "E:\文件\WalkUp\mpv\mp3\花柚Flower、LumynX - HOVE (Slowed).mp3"
 # "E:\文件\音频\生日快乐.mp3"

@@ -1,1 +1,1 @@
-python -m nuitka --windows-console-mode=attach --windows-icon-from-ico=".ico" ".py"
+python -m nuitka --windows-console-mode=attach --msvc=latest --windows-icon-from-ico=".ico" ".py"
