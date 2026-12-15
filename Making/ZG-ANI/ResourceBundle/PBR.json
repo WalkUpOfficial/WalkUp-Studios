@@ -1,0 +1,51 @@
+{
+  "SkyBackGroundColor": "lightblue",
+  "SkyBackGroundOpacity": 1.0,
+  "SkyCloudColor": "white",
+  "SkyCouldOpacity": 0.95,
+
+  "Sky": {
+    "SunElevation": 55.0,
+    "SunAzimuth": 38.0,
+    "RayleighStrength": 1.0,
+    "MieStrength": 0.55,
+    "CloudCoverage": 0.0,
+    "CloudSpeed": 0.010,
+    "CloudBottom": 600.0,
+    "CloudTop": 1800.0,
+    "CloudDensity": 0.90,
+    "CloudSteps": 14,
+    "CloudPuffScale": 150.0,
+    "CloudScale": 0.35,
+    "BeamIntensity": 0.55
+  },
+
+
+  "PBR": {
+    "EnvIntensity": 0.68,
+    "SpecularOcclusion": true,
+    "ShadowMapSize": 1024,
+    "ShadowSoftness": 1.4,
+    "Exposure": 0.80,
+    "ToneMap": "ACES",
+
+    "Texture": {
+      "Enabled": 1.0,
+      "Anisotropy": 4.0,
+      "Parallax": 1.0,
+      "ParallaxScale": 1.0,
+      "NormalStrength": 2.30,
+      "RoughnessBlend": 0.88,
+      "AlbedoBlend": 0.94,
+      "AOStrength": 0.95
+    }
+  },
+
+  "Motion": {
+    "Mode": "opening",
+    "Duration": 7.5,
+    "FadeIn": 1.2
+  },
+
+  "Materials": "materials/default"
+}

@@ -1,0 +1,24 @@
+{
+  "_readme": "材质表。albedo 是线性 RGB；roughness 0=镜面 1=全哑光；detail 控制表面颗粒/脏化强度。改这里不用改代码。",
+  "materials": {
+    "red_wall":    {"albedo": [0.330, 0.030, 0.022], "metallic": 0.0, "roughness": 0.62, "detail": 0.65},
+    "red_column":  {"albedo": [0.260, 0.020, 0.015], "metallic": 0.0, "roughness": 0.45, "detail": 0.35},
+    "roof_tile":   {"albedo": [0.780, 0.400, 0.030], "metallic": 0.0, "roughness": 0.32, "detail": 0.22, "emissive": [0.022, 0.011, 0.002]},
+    "roof_ridge":  {"albedo": [0.480, 0.200, 0.030], "metallic": 0.0, "roughness": 0.26, "detail": 0.30},
+    "marble":      {"albedo": [0.780, 0.760, 0.720], "metallic": 0.0, "roughness": 0.38, "detail": 0.42},
+    "gold":        {"albedo": [1.000, 0.720, 0.260], "metallic": 1.0, "roughness": 0.18, "detail": 0.20},
+    "wood_dark":   {"albedo": [0.205, 0.048, 0.030], "metallic": 0.0, "roughness": 0.52, "detail": 0.45},
+    "wood_beam":   {"albedo": [0.030, 0.085, 0.075], "metallic": 0.0, "roughness": 0.50, "detail": 0.40},
+    "stone_floor": {"albedo": [0.360, 0.350, 0.330], "metallic": 0.0, "roughness": 0.68, "detail": 0.55, "pattern": 1},
+    "void":        {"albedo": [0.020, 0.018, 0.016], "metallic": 0.0, "roughness": 0.92, "detail": 0.15},
+    "bronze":      {"albedo": [0.340, 0.230, 0.120], "metallic": 0.85, "roughness": 0.42, "detail": 0.55},
+    "ground":      {"albedo": [0.232, 0.226, 0.204], "metallic": 0.0, "roughness": 0.92, "detail": 0.85, "pattern": 1},
+
+    "water":       {"albedo": [0.024, 0.046, 0.048], "metallic": 0.0, "roughness": 0.05, "detail": 0.10, "pattern": 2},
+    "foliage":     {"albedo": [0.088, 0.165, 0.058], "metallic": 0.0, "roughness": 0.82, "detail": 0.55},
+    "grass":       {"albedo": [0.118, 0.188, 0.070], "metallic": 0.0, "roughness": 0.90, "detail": 0.75},
+    "city":        {"albedo": [0.180, 0.176, 0.168], "metallic": 0.0, "roughness": 0.72, "detail": 0.35},
+    "lamp":        {"albedo": [1.000, 0.870, 0.640], "emissive": [1.700, 1.320, 0.780], "metallic": 0.0, "roughness": 0.30, "detail": 0.10},
+    "flag":        {"albedo": [0.430, 0.035, 0.026], "metallic": 0.0, "roughness": 0.55, "detail": 0.18}
+  }
+}
