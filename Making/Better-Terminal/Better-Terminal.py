@@ -7,7 +7,7 @@ import json
 path = System32.file.user()
 
 # 基层
-def cmd_exit(args): sys.exit(0)
+def cmd_exit(*args): sys.exit(0)
 def cmd_print(args): print(' '.join(args))
 def occurr_errer(line): print(f'\'{line}\' 不是一个可执行的程序或指令', color='red')
 def crash_test(args):
@@ -90,6 +90,9 @@ def add(args):
             print('Added topic.')
         else: raise
     except Exception as e: print(f'\'add {''.join(args)}\'不是一个存在的指令。\n错误代码 : {e}')
+def delete(args):
+    if args[0] == 'file':
+        if os.path.exists(args[1]): System32.file.delete(args[1])
 
 # commands menu
 programs = {
@@ -98,6 +101,7 @@ programs = {
     'set': set_, 
     'crash': crash_test, 
     'add': add, 
+    'delete':delete
 }
 
 blacklist = {
