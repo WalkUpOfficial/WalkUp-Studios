@@ -2002,15 +2002,21 @@ class game_window(glass_window_base):
         self.feedback_page.hide()
 
         icon_top = int(page_height * 0.22)
+        # 记住居中位置：滑出去的动画不再改动它，下一次仍从这个点滑回来，不会一次比一次往左歪
+        self.feedback_icon_home = QPoint((page_width - feedback_icon_size) // 2, icon_top)
+        self.feedback_label_home = QPoint(0, icon_top + feedback_icon_size + 20)
+
         self.feedback_icon = QLabel(self.feedback_page)
-        self.feedback_icon.setGeometry((page_width - feedback_icon_size) // 2, icon_top, feedback_icon_size, feedback_icon_size)
+        self.feedback_icon.setGeometry(
+            self.feedback_icon_home.x(), self.feedback_icon_home.y(), feedback_icon_size, feedback_icon_size,
+        )
         self.feedback_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.feedback_icon_effect = QGraphicsOpacityEffect(self.feedback_icon)
         self.feedback_icon_effect.setOpacity(0.0)
         self.feedback_icon.setGraphicsEffect(self.feedback_icon_effect)
 
         self.feedback_label = QLabel('恭喜你答对了', self.feedback_page)
-        self.feedback_label.setGeometry(0, icon_top + feedback_icon_size + 20, page_width, 56)
+        self.feedback_label.setGeometry(self.feedback_label_home.x(), self.feedback_label_home.y(), page_width, 56)
         self.feedback_label.setFont(make_font(31, True))
         self.feedback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.feedback_label.setStyleSheet('color: rgba(38, 150, 100, 245); background: transparent;')
@@ -2097,13 +2103,12 @@ class game_window(glass_window_base):
 
         self.feedback_page.show()
         self.feedback_page.raise_()
-        icon_final = self.feedback_icon.pos()
-        label_final = self.feedback_label.pos()
+        # 终点固定用记录下来居中位置，绝不用“当前位置”，否则每答一题就往左挪一次
         start_offset = QPoint(-90, 0)
         enter_group = QParallelAnimationGroup(self)
         for widget, effect, final_position in (
-            (self.feedback_icon, self.feedback_icon_effect, icon_final),
-            (self.feedback_label, self.feedback_label_effect, label_final),
+            (self.feedback_icon, self.feedback_icon_effect, self.feedback_icon_home),
+            (self.feedback_label, self.feedback_label_effect, self.feedback_label_home),
         ):
             widget.move(final_position + start_offset)
             effect.setOpacity(0.0)
@@ -2143,7 +2148,10 @@ class game_window(glass_window_base):
         exit_group.start()
 
     def finish_answer_feedback(self):
+        # 收掉结果层，并把勾 / 叉摆回居中位置，下一题判定时还从这里起步
         self.feedback_page.hide()
+        self.feedback_icon.move(self.feedback_icon_home)
+        self.feedback_label.move(self.feedback_label_home)
         self.resume_question()
 
     def resume_question(self):
@@ -2399,9 +2407,10 @@ class game_window(glass_window_base):
                 self.show_hint('数字得用上面给你的那些', True)
                 return
         if value != Fraction(target_value):
-            self.show_hint('结果是 ' + str(value) + '，不是 ' + str(target_value), True)
+            # 算式没问题、结果不对，这就是答错：走完整判题动画，滑回来还是这道题，重答
+            self.finish_question('wrong', '不好意思你答错了')
             return
-        self.finish_question('right', '答对')
+        self.finish_question('right', '恭喜你答对了')
 
     def show_hint(self, text, is_error):
         self.hint_label.setText(text)
@@ -2412,7 +2421,6 @@ class game_window(glass_window_base):
 
     def finish_question(self, status, note):
         self.tick_timer.stop()
-        elapsed_time = self.question_clock.elapsed() / 1000.0
         if status == 'wrong':
             # 答错不算过关：不记成绩、题号不动，过完判题动画还滑回这道题重答，计时重置回五分钟
             self.play_answer_exit(lambda: self.show_answer_feedback(status))
@@ -2420,7 +2428,7 @@ class game_window(glass_window_base):
         self.results.append({
             'index': self.current_index + 1,
             'status': status,
-            'time': elapsed_time,
+            'time': self.question_clock.elapsed() / 1000.0,
             'expression': self.expression_panel.expression_text(),
         })
         self.current_index += 1
