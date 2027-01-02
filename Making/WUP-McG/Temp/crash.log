@@ -1,0 +1,4 @@
+Windows fatal exception: code 0x8001010d
+
+Current thread 0x00001708 (most recent call first):
+  File "E:\WalkUp-Studios\Making\WUP-McG\24-point.pyw", line 2325 in <module>

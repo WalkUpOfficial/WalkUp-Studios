@@ -128,10 +128,23 @@ target_value = 24
 # 这几个数是我先填的默认值，你想改直接改这里
 # 数字个数是从 4 往上递进的：4 → 6 → 9 → 12，超过 9 就是排成更大的矩阵
 difficulty_table = {
-    '简单': {'number_count': 4, 'number_max': 9, 'numbers_used_min': 2, 'numbers_used_max': 3},
+    '简单': {'number_count': 4, 'number_max': 9, 'numbers_used_min': 4, 'numbers_used_max': 4},
     '普通': {'number_count': 6, 'number_max': 13, 'numbers_used_min': 3, 'numbers_used_max': 4},
     '专业': {'number_count': 9, 'number_max': 20, 'numbers_used_min': 4, 'numbers_used_max': 4},
     '超难': {'number_count': 12, 'number_max': 30, 'numbers_used_min': 4, 'numbers_used_max': 4},
+}
+
+# 难度自检 : 光“能凑出 24”还不算过关，还得看这道解配不配这一档难度
+# allow_fraction / allow_negative 是“算式中间过程”能不能出现分数 / 负数
+# 简单档给 4 个数、四个必须全部用上（不留干扰项），而且只能整数、不能出负数
+# reject_neutral 是“乘 1 / 除 1 / 加减 0”这种凑数运算要不要判不合格：
+#   简单档四个数必须全用上，那个 1 是玩家真得用掉的，不能算凑数；有干扰项的档才拦
+# 配对不上就整组数作废，重新随机，不允许“一凑出 24 就塞进关卡”
+difficulty_check_rules = {
+    '简单': {'allow_fraction': False, 'allow_negative': False, 'reject_neutral': False},
+    '普通': {'allow_fraction': False, 'allow_negative': True, 'reject_neutral': True},
+    '专业': {'allow_fraction': True, 'allow_negative': True, 'reject_neutral': True},
+    '超难': {'allow_fraction': True, 'allow_negative': True, 'reject_neutral': True},
 }
 
 # 这一题有几个数字就排几列：4 个排 2×2，6 到 9 个排 3 列，再多就排 4 列的矩阵
@@ -198,7 +211,8 @@ operator_tile_width = 88
 operator_tile_height = 52
 operator_tile_gap = 10
 
-question_time_limit = 30.0
+# 每题给五分钟，答不完就强制下一题
+question_time_limit = 300.0
 token_mime_type = 'application/x-mcg-token'
 
 # ========== 启动参数 : 从 sys.argv 里读，方便测试的时候直接传参 ==========
@@ -222,6 +236,9 @@ if 'time-limit' in command_line_options:
     question_time_limit = float(command_line_options['time-limit'])
 window_offscreen = 'offscreen' in command_line_options
 autotest_running = 'autotest' in command_line_options
+if 'autotest-timeout' in command_line_options and 'time-limit' not in command_line_options:
+    # 超时自检必须用短时限，不然两分钟根本等不到超时
+    question_time_limit = 2.0
 
 # ========== 出题与验算 ==========
 class search_budget_exceeded(Exception):
@@ -287,20 +304,99 @@ def find_solution(numbers, operations, used_min, used_max):
                 return solution
     return None
 
+def check_solution_difficulty(solution_text, difficulty_name):
+    # 把验算出来的解法再过一遍难度这一关：按该档规则看中间过程允不允许分数 / 负数
+    # 合格就把这道解实际用到的数字交回来，不合格（含最后不等于 24）返回 None
+    rules = difficulty_check_rules[difficulty_name]
+
+    class difficulty_unfit(Exception):
+        pass
+
+    normalized = solution_text.replace('×', '*').replace('÷', '/').replace('−', '-')
+    try:
+        solution_tree = ast.parse(normalized, mode='eval')
+    except SyntaxError:
+        return None
+    used_values = []
+
+    def walk(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            used_values.append(node.value)
+            return Fraction(node.value)
+        if isinstance(node, ast.BinOp):
+            left_value = walk(node.left)
+            right_value = walk(node.right)
+            if isinstance(node.op, ast.Add):
+                result = left_value + right_value
+            elif isinstance(node.op, ast.Sub):
+                result = left_value - right_value
+            elif isinstance(node.op, ast.Mult):
+                result = left_value * right_value
+            elif isinstance(node.op, ast.Div):
+                if right_value == 0:
+                    raise difficulty_unfit('除数是 0')
+                result = left_value / right_value
+            else:
+                raise difficulty_unfit('不认识的运算')
+            if not rules['allow_fraction'] and result.denominator != 1:
+                raise difficulty_unfit('中间出了分数')
+            if not rules['allow_negative'] and result < 0:
+                raise difficulty_unfit('中间出了负数')
+            # 凑数用的无效运算也不要：乘 1、除 1、加减 0 都算这道解不合格
+            if isinstance(node.op, ast.Mult) and (left_value == 1 or right_value == 1):
+                raise difficulty_unfit('乘 1 凑数')
+            if isinstance(node.op, ast.Div) and right_value == 1:
+                raise difficulty_unfit('除 1 凑数')
+            if isinstance(node.op, (ast.Add, ast.Sub)) and (left_value == 0 or right_value == 0):
+                raise difficulty_unfit('加减 0 凑数')
+            return result
+        raise difficulty_unfit('算式看不懂')
+
+    try:
+        final_value = walk(solution_tree.body)
+    except difficulty_unfit:
+        return None
+    if final_value != Fraction(target_value):
+        return None
+    return used_values
+
+def verify_question_difficulty(numbers, solution, difficulty_name):
+    # 这一组数 + 这道解，到底配不配当前难度：用到的个数要在范围内，且必须是用上面发给玩家的那些数
+    config = difficulty_table[difficulty_name]
+    used_values = check_solution_difficulty(solution, difficulty_name)
+    if used_values is None:
+        return False
+    if len(used_values) < config['numbers_used_min'] or len(used_values) > config['numbers_used_max']:
+        return False
+    remaining_numbers = list(numbers)
+    for used_value in used_values:
+        if used_value in remaining_numbers:
+            remaining_numbers.remove(used_value)
+        else:
+            return False
+    return True
+
 def build_question(difficulty_name, operation_group_name):
-    # 随机生成一组数，验算能凑出 24 才收下，验不过就换一组
+    # 随机生成一组数 → 验算能不能凑出 24 → 再验一遍这题配不配当前难度
+    # 两道关都过了才收下，任何一道没过就换一组数重来（不允许“凑出 24 就直接塞进关卡”）
     config = difficulty_table[difficulty_name]
     operations = operation_groups[operation_group_name]
-    for attempt in range(600):
+    rejected_by_difficulty = 0
+    for attempt in range(900):
         numbers = [random.randint(1, config['number_max']) for _ in range(config['number_count'])]
         solution = find_solution(numbers, operations, config['numbers_used_min'], config['numbers_used_max'])
-        if solution is not None:
-            return {
-                'numbers': numbers,
-                'solution': solution,
-                'operations': operation_group_name,
-                'difficulty': difficulty_name,
-            }
+        if solution is None:
+            continue
+        if not verify_question_difficulty(numbers, solution, difficulty_name):
+            rejected_by_difficulty += 1
+            continue
+        return {
+            'numbers': numbers,
+            'solution': solution,
+            'operations': operation_group_name,
+            'difficulty': difficulty_name,
+            'rejected_by_difficulty': rejected_by_difficulty,
+        }
     raise RuntimeError('这组配置太难随机，凑不出 24：' + difficulty_name + ' / ' + operation_group_name)
 
 # ========== 算式求值 ==========
@@ -416,6 +512,23 @@ def enable_native_blur(window_handle, tint_color=0x33F4F8FF):
             return True
     return False
 
+def prepare_scaled_background(source_pixmap, target_width, target_height):
+    # 把底图按“铺满裁切”一次性做成正好目标尺寸的一张图，动画期间直接贴，不再逐帧缩放
+    if source_pixmap is None or source_pixmap.isNull():
+        return None
+    target_width = max(1, int(target_width))
+    target_height = max(1, int(target_height))
+    scale_ratio = max(target_width / source_pixmap.width(), target_height / source_pixmap.height())
+    scaled_pixmap = source_pixmap.scaled(
+        max(1, int(source_pixmap.width() * scale_ratio)),
+        max(1, int(source_pixmap.height() * scale_ratio)),
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    offset_x = max(0, (scaled_pixmap.width() - target_width) // 2)
+    offset_y = max(0, (scaled_pixmap.height() - target_height) // 2)
+    return scaled_pixmap.copy(offset_x, offset_y, target_width, target_height)
+
 class glass_window_base(QWidget):
     # 无边框圆角窗 : 上方画玻璃，原生模糊挂在窗口句柄上
     def __init__(self, title_text, icon_pixmap=None):
@@ -425,6 +538,8 @@ class glass_window_base(QWidget):
         self.window_drag_offset = None
         self.closing = False
         self.glass_background_pixmap = None
+        self.background_cache_key = None
+        self.background_cache_pixmap = None
         if not use_acrylic_glass and os.path.isfile(glass_background_path):
             loaded_pixmap = QPixmap(glass_background_path)
             self.glass_background_pixmap = None if loaded_pixmap.isNull() else loaded_pixmap
@@ -436,6 +551,17 @@ class glass_window_base(QWidget):
 
     def panel_rect(self):
         return self.rect().adjusted(panel_margin, panel_margin, -panel_margin, -panel_margin)
+
+    def scaled_background_pixmap(self, target_width, target_height):
+        # 底图按目标尺寸缓存一份，尺寸没变就直接复用，动画时每帧都省掉一次重缩放
+        cache_key = (int(target_width), int(target_height))
+        if self.background_cache_key == cache_key and self.background_cache_pixmap is not None:
+            return self.background_cache_pixmap
+        self.background_cache_pixmap = prepare_scaled_background(self.glass_background_pixmap, target_width, target_height)
+        self.background_cache_key = cache_key
+        if self.background_cache_pixmap is None:
+            return QPixmap(max(1, int(target_width)), max(1, int(target_height)))
+        return self.background_cache_pixmap
 
     def center_on_screen(self):
         screen = self.screen()
@@ -539,22 +665,11 @@ class glass_window_base(QWidget):
         painter.setClipPath(glass_path)
         if self.glass_background_pixmap is not None:
             # 贴底图：按“铺满裁切”缩放，保证不变形、不留空
+            # 缩放很贵（原图 1773x1330），所以按目标尺寸缓存一份，动画期间每帧直接贴缓存
             target_width = max(1, int(panel_rect.width()))
             target_height = max(1, int(panel_rect.height()))
-            source_pixmap = self.glass_background_pixmap
-            scale_ratio = max(target_width / source_pixmap.width(), target_height / source_pixmap.height())
-            scaled_pixmap = source_pixmap.scaled(
-                max(1, int(source_pixmap.width() * scale_ratio)),
-                max(1, int(source_pixmap.height() * scale_ratio)),
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            offset_x = max(0, (scaled_pixmap.width() - target_width) // 2)
-            offset_y = max(0, (scaled_pixmap.height() - target_height) // 2)
-            painter.drawPixmap(
-                int(panel_rect.x()), int(panel_rect.y()), scaled_pixmap,
-                offset_x, offset_y, target_width, target_height,
-            )
+            cached_background = self.scaled_background_pixmap(target_width, target_height)
+            painter.drawPixmap(int(panel_rect.x()), int(panel_rect.y()), cached_background)
             # 底图上再压一层薄乳白，字压在上面才看得清
             painter.fillPath(glass_path, QColor(255, 255, 255, 118))
             paint_mode = '花卉底图'
@@ -725,6 +840,46 @@ def paint_glass_face(painter, face_rect, selection_progress, hover_progress, rad
     painter.setBrush(QColor(255, 255, 255, int(60 - 14 * selection_progress)))
     painter.drawPath(highlight_path)
     painter.restore()
+
+def warm_up_animation_cache():
+    # 开头先热一遍：字体栅格化、底图缩放、透明效果层、属性动画的首次开销全花在这里，
+    # 免得进关卡后第一段滑动动画卡一下（这段耗时就是启动时的等待）
+    warm_clock = QElapsedTimer()
+    warm_clock.start()
+    warmed_text = '0123456789+-×÷()剩余秒目标请选择模式更多组合开始生成答对超时用时'
+    for pixel_size in (13, 14, 15, 17, 18, 20, 22, 24, 26, 34):
+        for is_bold in (False, True):
+            QFontMetrics(make_font(pixel_size, is_bold)).horizontalAdvance(warmed_text)
+    if os.path.isfile(glass_background_path):
+        source_pixmap = QPixmap(glass_background_path)
+        if not source_pixmap.isNull():
+            # 两个窗口尺寸的底图都在开头缩放好
+            prepare_scaled_background(source_pixmap, select_window_width, select_window_height)
+            prepare_scaled_background(source_pixmap, game_window_width, game_window_height)
+    # 玻璃面先画一次，把画笔 / 圆角路径 / 渐变的首次开销算掉
+    warm_pixmap = QPixmap(240, 120)
+    warm_pixmap.fill(Qt.GlobalColor.transparent)
+    warm_painter = QPainter(warm_pixmap)
+    warm_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    paint_glass_face(warm_painter, QRectF(1.0, 1.0, 238.0, 118.0), 0.5, 0.5, chip_radius)
+    warm_painter.end()
+    # 动画机器热一趟：隐藏控件 + 透明效果层 + 真跑一次属性动画
+    warm_widget = QWidget()
+    warm_widget.resize(80, 40)
+    warm_effect = QGraphicsOpacityEffect(warm_widget)
+    warm_effect.setOpacity(0.0)
+    warm_widget.setGraphicsEffect(warm_effect)
+    warm_animation = QPropertyAnimation(warm_effect, b'opacity', warm_widget)
+    warm_animation.setDuration(60)
+    warm_animation.setStartValue(0.0)
+    warm_animation.setEndValue(1.0)
+    warm_animation.start()
+    while warm_animation.state() == QAbstractAnimation.State.Running and warm_clock.elapsed() < 900:
+        app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 5)
+    warm_widget.deleteLater()
+    write_glass_debug('预热动画缓存耗时=%.0f ms' % warm_clock.elapsed())
+
+warm_up_animation_cache()
 
 class glass_chip(QWidget):
     # 液态玻璃按钮 : 悬停渐亮，选中的时候颜色慢慢渐变过去
@@ -1086,8 +1241,25 @@ class expression_box(QWidget):
             # 控件已经被销毁（换题 / 关窗之后残留的引用），把登记表里的死引用清掉就行
             tile_registry.pop(token['tile'], None)
 
+    def insert_position(self):
+        # 落点：括号对中间那个空槽，新块插在槽前面，所以“数可以拖到中间”
+        for index in range(len(self.tokens) - 1, -1, -1):
+            if self.tokens[index]['kind'] == 'slot':
+                return index
+        return len(self.tokens)
+
     def append_token(self, kind, text, tile_id):
-        self.tokens.append({'kind': kind, 'text': text, 'tile': tile_id})
+        insert_at = self.insert_position()
+        if kind == 'bracket':
+            # 一个“（）”拖上来就得到一整对括号，中间留个空槽等数字 / 运算符
+            pair_tokens = [
+                {'kind': 'operator', 'text': '(', 'tile': 0},
+                {'kind': 'slot', 'text': '', 'tile': 0},
+                {'kind': 'operator', 'text': ')', 'tile': 0},
+            ]
+            self.tokens[insert_at:insert_at] = pair_tokens
+        else:
+            self.tokens.insert(insert_at, {'kind': kind, 'text': text, 'tile': tile_id})
         self.update()
 
     def remove_token_at(self, index):
@@ -1097,25 +1269,28 @@ class expression_box(QWidget):
             self.update()
 
     def expression_text(self):
-        return ''.join(token['text'] for token in self.tokens)
+        return ''.join(token['text'] for token in self.tokens if token['kind'] != 'slot')
 
     def number_count_used(self):
         return sum(1 for token in self.tokens if token['kind'] == 'number')
 
-    def token_rects(self):
-        # 一行一行排，排不下就换行
+    def token_layout(self):
+        # 一行一行排，排不下就换行；空槽不占块，只留一小段空隙给括号撑开
         metrics = QFontMetrics(self.font())
-        rects = []
+        layout = []
         current_x = float(self.padding)
         current_y = float(self.padding)
-        for token in self.tokens:
+        for index, token in enumerate(self.tokens):
+            if token['kind'] == 'slot':
+                current_x += 22.0
+                continue
             token_width = max(46.0, float(metrics.horizontalAdvance(token['text'])) + 26.0)
             if current_x + token_width > self.width() - self.padding and current_x > self.padding:
                 current_x = float(self.padding)
                 current_y += self.token_height + self.token_gap
-            rects.append(QRectF(current_x, current_y, token_width, float(self.token_height)))
+            layout.append((index, QRectF(current_x, current_y, token_width, float(self.token_height))))
             current_x += token_width + self.token_gap
-        return rects
+        return layout
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasFormat(token_mime_type):
@@ -1147,7 +1322,7 @@ class expression_box(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             press_position = event.position()
-            for index, token_rect in enumerate(self.token_rects()):
+            for index, token_rect in self.token_layout():
                 if token_rect.contains(press_position):
                     self.remove_token_at(index)
                     return
@@ -1175,7 +1350,8 @@ class expression_box(QWidget):
             return
 
         metrics = QFontMetrics(self.font())
-        for token, token_rect in zip(self.tokens, self.token_rects()):
+        for token_index, token_rect in self.token_layout():
+            token = self.tokens[token_index]
             token_path = QPainterPath()
             token_path.addRoundedRect(token_rect, 12.0, 12.0)
             if token['kind'] == 'number':
@@ -1571,7 +1747,7 @@ class game_window(glass_window_base):
         self.target_label.setGeometry(page_width - 400, 22, 320, 26)
         self.target_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        self.time_label = QLabel('剩余 30.0 秒', page)
+        self.time_label = QLabel('剩余 ' + ('%.1f' % question_time_limit) + ' 秒', page)
         self.time_label.setFont(make_font(15, True))
         self.time_label.setStyleSheet('color: rgba(52, 110, 226, 230); background: transparent;')
         self.time_label.setGeometry(page_width - 400, 50, 320, 24)
@@ -1612,7 +1788,8 @@ class game_window(glass_window_base):
         self.expression_panel.token_released_callback = self.return_number_tile
         self.place_number_tiles_instantly()
 
-        operation_names = ['('] + self.operation_symbol_list + [')']
+        # 括号只出一个按钮：拖上去就是完整一对（），中间留空槽，数字可以直接拖进括号里
+        operation_names = list(self.operation_symbol_list) + ['（ ）']
         self.operator_tiles = []
         # 数字排几行就往下让几行，别跟矩阵压在一起
         number_row_count = (self.maximum_number_count + self.number_columns - 1) // self.number_columns
@@ -1624,7 +1801,8 @@ class game_window(glass_window_base):
         row_width = row_count * operator_tile_width + (row_count - 1) * operator_tile_gap
         row_left = (page_width - row_width) // 2
         for column_index, name in enumerate(operation_names):
-            tile = drag_tile('operator', name, page, 18)
+            tile_kind = 'bracket' if name.startswith('（') else 'operator'
+            tile = drag_tile(tile_kind, name, page, 18)
             tile.setGeometry(
                 row_left + column_index * (operator_tile_width + operator_tile_gap),
                 operator_row_top, operator_tile_width, operator_tile_height,
@@ -2033,6 +2211,18 @@ def run_autotest():
         expected_position = window.number_slot_position(len(window.number_tiles) - 1)
         write_autotest_report('[自检/ED] 点掉算式的块后格子: ' + ','.join(tile.text for tile in window.number_tiles))
         write_autotest_report('[自检/ED] 退回来的那块位置 ' + str(last_tile.pos()) + ' / 应该在 ' + str(expected_position))
+        # 括号自检：拖一个“（）”上去 → 后面的数字 / 运算符应该落进括号中间
+        expression_panel = window.expression_panel
+        expression_panel.append_token('bracket', '（）', 0)
+        expression_panel.append_token('number', '5', 0)
+        expression_panel.append_token('operator', '+', 0)
+        expression_panel.append_token('number', '6', 0)
+        write_autotest_report(
+            '[自检/ED] 括号实测: 依次拖入（）/5/＋/6 之后算式="' + expression_panel.expression_text() +
+            '"，用到的数字个数=' + str(expression_panel.number_count_used())
+        )
+        while expression_panel.tokens:
+            expression_panel.remove_token_at(0)
 
     def step_after_return():
         save_screenshot('autotest_returned.png')
