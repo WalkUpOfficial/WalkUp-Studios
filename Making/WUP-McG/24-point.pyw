@@ -1,9 +1,16 @@
 import os
 import sys
+import json
+import time
 import ctypes
 import shutil
+import threading
 import subprocess
 import importlib.util
+
+# 不许在项目里落 __pycache__：导入任何模块都不要写 .pyc
+sys.dont_write_bytecode = True
+
 import WalkUpTools
 
 # ========== Qt 运行库 : 内核已经把完整组件库解压了, 这里直接用 ==========
@@ -105,7 +112,7 @@ window_config = {
     "title":"24 点 - GW",  # GW 是 Game Window 的缩写
     "icon":{
         "title":assets.get_icon('title_icon.png'), 
-        "info icon":assets.get_system_icon('info_icon.png')
+        "info icon":assets.get_system_icon('WUP-McG.png')
     }, 
 }
 
@@ -139,12 +146,14 @@ difficulty_table = {
 # 简单档给 4 个数、四个必须全部用上（不留干扰项），而且只能整数、不能出负数
 # reject_neutral 是“乘 1 / 除 1 / 加减 0”这种凑数运算要不要判不合格：
 #   简单档四个数必须全用上，那个 1 是玩家真得用掉的，不能算凑数；有干扰项的档才拦
+# require_subtraction 是简单档额外要求：能用减号的时候，解法里必须真出现一个减号，
+#   否则全是一个劲往下加，简单档永远是 a+b+c+d，看不到减号和括号
 # 配对不上就整组数作废，重新随机，不允许“一凑出 24 就塞进关卡”
 difficulty_check_rules = {
-    '简单': {'allow_fraction': False, 'allow_negative': False, 'reject_neutral': False},
-    '普通': {'allow_fraction': False, 'allow_negative': True, 'reject_neutral': True},
-    '专业': {'allow_fraction': True, 'allow_negative': True, 'reject_neutral': True},
-    '超难': {'allow_fraction': True, 'allow_negative': True, 'reject_neutral': True},
+    '简单': {'allow_fraction': False, 'allow_negative': False, 'reject_neutral': False, 'require_subtraction': True},
+    '普通': {'allow_fraction': False, 'allow_negative': True, 'reject_neutral': True, 'require_subtraction': False},
+    '专业': {'allow_fraction': True, 'allow_negative': True, 'reject_neutral': True, 'require_subtraction': False},
+    '超难': {'allow_fraction': True, 'allow_negative': True, 'reject_neutral': True, 'require_subtraction': False},
 }
 
 # 这一题有几个数字就排几列：4 个排 2×2，6 到 9 个排 3 列，再多就排 4 列的矩阵
@@ -193,10 +202,122 @@ operation_groups = {
 # ========== 配置 : 窗口 ==========
 select_window_width = 820
 select_window_height = 620
-expanded_window_width = 980
-expanded_window_height = 700
+# 生成关卡那一屏比选择屏稍微大一点就够，不再撑满大半块屏幕
+expanded_window_width = 653
+expanded_window_height = 463
 game_window_width = 900
 game_window_height = 720
+generating_icon_size = 140
+
+# 判题结果那一屏：整页向右弹走 → 绿勾 / 红叉 + 一句结论 → 向左滑走 → 题目再从左边滑回来
+feedback_icon_size = 148
+feedback_hold_ms = 900
+feedback_slide_offset = 240
+
+# 出题交给后台线程，结果走 Temp 里两个中转文件回给界面：
+#   level_state.json 只放状态（running / done / failed + 已出几题），topic 文件放题目本体
+# 界面只读文件、不碰线程里的任何东西，所以进度条一点都不会被生成卡住
+question_generate_thread_budget_ms = 180
+# 出一题之后歇半秒，再出下一题
+question_generate_gap_ms = 500
+question_generate_total_limit_ms = 45000
+state_poll_interval_ms = 120
+level_state_path = os.path.join(temp_directory, 'level_state.json')
+level_topic_path = os.path.join(temp_directory, 'level_topic.json')
+
+def write_json_atomic(target_path, payload):
+    # 先写临时文件再整体换名：界面哪怕正好在读，也不会读到写了一半的半个 JSON
+    writing_path = target_path + '.writing'
+    try:
+        with open(writing_path, 'w', encoding='utf-8') as target_file:
+            json.dump(payload, target_file, ensure_ascii=False)
+        os.replace(writing_path, target_path)
+    except OSError:
+        print('[Level/STATE|ED] 写文件失败', target_path)
+
+def read_json_file(target_path):
+    try:
+        with open(target_path, 'r', encoding='utf-8') as target_file:
+            return json.load(target_file)
+    except (OSError, ValueError):
+        return None
+
+def clear_level_transfer_files():
+    for target_path in (level_state_path, level_topic_path, level_state_path + '.writing', level_topic_path + '.writing'):
+        try:
+            os.remove(target_path)
+        except OSError:
+            continue
+
+class question_generation_thread(threading.Thread):
+    # 后台只干一件事：随机出题 → 验算 → 难度自检，出一道就刷一次 state，全出完写 topic 再标 done
+    def __init__(self, difficulty_name, operation_group_name, total_count, total_limit_ms):
+        super().__init__(daemon=True)
+        self.difficulty_name = difficulty_name
+        self.operation_group_name = operation_group_name
+        self.total_count = total_count
+        self.total_limit_ms = total_limit_ms
+        self.stop_requested = False
+
+    def wait_before_next_question(self):
+        # 半秒等待要能随时被打断，不然关窗之后线程还干等着
+        waited_ms = 0
+        while waited_ms < question_generate_gap_ms:
+            if self.stop_requested:
+                return False
+            time.sleep(0.05)
+            waited_ms += 50
+        return not self.stop_requested
+
+    def run(self):
+        questions = []
+        start_clock = time.perf_counter()
+        write_json_atomic(level_topic_path, {
+            'difficulty': self.difficulty_name,
+            'operations': self.operation_group_name,
+            'questions': questions,
+        })
+        write_json_atomic(level_state_path, {
+            'status': 'running', 'done': 0, 'total': self.total_count, 'message': '',
+        })
+        while len(questions) < self.total_count:
+            if self.stop_requested:
+                write_json_atomic(level_state_path, {
+                    'status': 'stopped', 'done': len(questions), 'total': self.total_count, 'message': '',
+                })
+                print('[Level/THREAD|ED] 中途被叫停，已出', len(questions), '题')
+                return
+            question = build_question(self.difficulty_name, self.operation_group_name,
+                                      time_budget_ms=question_generate_thread_budget_ms)
+            if question is not None:
+                questions.append(question)
+                write_json_atomic(level_topic_path, {
+                    'difficulty': self.difficulty_name,
+                    'operations': self.operation_group_name,
+                    'questions': questions,
+                })
+                write_json_atomic(level_state_path, {
+                    'status': 'running', 'done': len(questions), 'total': self.total_count, 'message': '',
+                })
+                # 出一道歇半秒再出下一道：进度条上能看清一题一题往上跳，也不会一股脑刷完
+                if len(questions) < self.total_count and not self.wait_before_next_question():
+                    write_json_atomic(level_state_path, {
+                        'status': 'stopped', 'done': len(questions), 'total': self.total_count, 'message': '',
+                    })
+                    print('[Level/THREAD|ED] 等下一题的间隙被叫停，已出', len(questions), '题')
+                    return
+                continue
+            if (time.perf_counter() - start_clock) * 1000 > self.total_limit_ms:
+                write_json_atomic(level_state_path, {
+                    'status': 'failed', 'done': len(questions), 'total': self.total_count,
+                    'message': '这组配置太难随机，换个运算组合试试',
+                })
+                print('[Level/THREAD|ED] 生成失败: 这组配置太难随机', self.difficulty_name, self.operation_group_name)
+                return
+        write_json_atomic(level_state_path, {
+            'status': 'done', 'done': len(questions), 'total': self.total_count, 'message': '',
+        })
+        print('[Level/THREAD|ED] 关卡生成完成，共', len(questions), '题')
 
 main_chip_height = 52
 difficulty_chip_width = 160
@@ -291,15 +412,18 @@ def search_subset(values, operations):
         return None
 
 def find_solution(numbers, operations, used_min, used_max):
+    # 运算顺序每次打乱：不然搜索永远先把加法试完，出题目全是 a+b+c+d 的纯加题
+    operations_order = list(operations)
+    random.shuffle(operations_order)
     if must_use_all_numbers:
-        return search_subset(numbers, operations)
+        return search_subset(numbers, operations_order)
     number_count_now = len(numbers)
     start_size = min(used_min, number_count_now)
     end_size = min(used_max, number_count_now)
     for subset_size in range(start_size, end_size + 1):
         for indexes in itertools.combinations(range(number_count_now), subset_size):
             subset = [numbers[index] for index in indexes]
-            solution = search_subset(subset, operations)
+            solution = search_subset(subset, operations_order)
             if solution is not None:
                 return solution
     return None
@@ -343,12 +467,13 @@ def check_solution_difficulty(solution_text, difficulty_name):
             if not rules['allow_negative'] and result < 0:
                 raise difficulty_unfit('中间出了负数')
             # 凑数用的无效运算也不要：乘 1、除 1、加减 0 都算这道解不合格
-            if isinstance(node.op, ast.Mult) and (left_value == 1 or right_value == 1):
-                raise difficulty_unfit('乘 1 凑数')
-            if isinstance(node.op, ast.Div) and right_value == 1:
-                raise difficulty_unfit('除 1 凑数')
-            if isinstance(node.op, (ast.Add, ast.Sub)) and (left_value == 0 or right_value == 0):
-                raise difficulty_unfit('加减 0 凑数')
+            if rules['reject_neutral']:
+                if isinstance(node.op, ast.Mult) and (left_value == 1 or right_value == 1):
+                    raise difficulty_unfit('乘 1 凑数')
+                if isinstance(node.op, ast.Div) and right_value == 1:
+                    raise difficulty_unfit('除 1 凑数')
+                if isinstance(node.op, (ast.Add, ast.Sub)) and (left_value == 0 or right_value == 0):
+                    raise difficulty_unfit('加减 0 凑数')
             return result
         raise difficulty_unfit('算式看不懂')
 
@@ -360,14 +485,19 @@ def check_solution_difficulty(solution_text, difficulty_name):
         return None
     return used_values
 
-def verify_question_difficulty(numbers, solution, difficulty_name):
+def verify_question_difficulty(numbers, solution, difficulty_name, operation_group_name):
     # 这一组数 + 这道解，到底配不配当前难度：用到的个数要在范围内，且必须是用上面发给玩家的那些数
     config = difficulty_table[difficulty_name]
+    rules = difficulty_check_rules[difficulty_name]
     used_values = check_solution_difficulty(solution, difficulty_name)
     if used_values is None:
         return False
     if len(used_values) < config['numbers_used_min'] or len(used_values) > config['numbers_used_max']:
         return False
+    # 这档的运算里有减号时，简单档要求解法里真用上减号，不然会全是纯加题
+    if rules.get('require_subtraction') and '减' in operation_groups[operation_group_name]:
+        if '−' not in solution:
+            return False
     remaining_numbers = list(numbers)
     for used_value in used_values:
         if used_value in remaining_numbers:
@@ -376,18 +506,26 @@ def verify_question_difficulty(numbers, solution, difficulty_name):
             return False
     return True
 
-def build_question(difficulty_name, operation_group_name):
+def build_question(difficulty_name, operation_group_name, time_budget_ms=None):
     # 随机生成一组数 → 验算能不能凑出 24 → 再验一遍这题配不配当前难度
     # 两道关都过了才收下，任何一道没过就换一组数重来（不允许“凑出 24 就直接塞进关卡”）
+    # time_budget_ms 给了就干到这个时间点先收手返回 None，交由下一拍接着随机，界面不卡
     config = difficulty_table[difficulty_name]
     operations = operation_groups[operation_group_name]
     rejected_by_difficulty = 0
-    for attempt in range(900):
+    search_clock = QElapsedTimer()
+    search_clock.start()
+    while True:
+        if time_budget_ms is not None and search_clock.elapsed() >= time_budget_ms:
+            return None
         numbers = [random.randint(1, config['number_max']) for _ in range(config['number_count'])]
+        # 1 最多出现一个，不然会出 (1×1) 这种纯粹凑数的题
+        if numbers.count(1) > 1:
+            continue
         solution = find_solution(numbers, operations, config['numbers_used_min'], config['numbers_used_max'])
         if solution is None:
             continue
-        if not verify_question_difficulty(numbers, solution, difficulty_name):
+        if not verify_question_difficulty(numbers, solution, difficulty_name, operation_group_name):
             rejected_by_difficulty += 1
             continue
         return {
@@ -397,7 +535,6 @@ def build_question(difficulty_name, operation_group_name):
             'difficulty': difficulty_name,
             'rejected_by_difficulty': rejected_by_difficulty,
         }
-    raise RuntimeError('这组配置太难随机，凑不出 24：' + difficulty_name + ' / ' + operation_group_name)
 
 # ========== 算式求值 ==========
 class expression_error(Exception):
@@ -720,13 +857,13 @@ class glass_window_base(QWidget):
         painter.drawPath(inner_path)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.window_drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        # 窗口不许拖动：按下不再记拖动偏移，位置由 place_window 定死
+        self.window_drag_offset = None
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if self.window_drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self.window_drag_offset)
+        # 窗口不许拖动：这里不做 move，交给控件自己的拖拽逻辑
+        self.window_drag_offset = None
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -853,8 +990,9 @@ def warm_up_animation_cache():
     if os.path.isfile(glass_background_path):
         source_pixmap = QPixmap(glass_background_path)
         if not source_pixmap.isNull():
-            # 两个窗口尺寸的底图都在开头缩放好
+            # 三个窗口尺寸的底图都在开头缩放好（含放大后的生成页，省得扩窗那一下卡）
             prepare_scaled_background(source_pixmap, select_window_width, select_window_height)
+            prepare_scaled_background(source_pixmap, expanded_window_width, expanded_window_height)
             prepare_scaled_background(source_pixmap, game_window_width, game_window_height)
     # 玻璃面先画一次，把画笔 / 圆角路径 / 渐变的首次开销算掉
     warm_pixmap = QPixmap(240, 120)
@@ -1394,8 +1532,8 @@ class mode_select_window(glass_window_base):
         self.capture_background()
 
         self.level_timer = QTimer(self)
-        self.level_timer.setInterval(0)
-        self.level_timer.timeout.connect(self.build_one_question)
+        self.level_timer.setInterval(state_poll_interval_ms)
+        self.level_timer.timeout.connect(self.poll_generation_state)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1536,7 +1674,7 @@ class mode_select_window(glass_window_base):
         self.generating_icon = QLabel(self.generating_page)
         icon_pixmap = QPixmap(icon_paths['info'])
         self.generating_icon.setPixmap(icon_pixmap.scaled(
-            150, 150,
+            generating_icon_size, generating_icon_size,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         ))
@@ -1563,10 +1701,11 @@ class mode_select_window(glass_window_base):
         panel_rect = self.panel_rect()
         page_width = panel_rect.width()
         page_height = panel_rect.height()
-        self.generating_icon.setGeometry((page_width - 150) // 2, int(page_height * 0.16), 150, 150)
+        self.generating_icon.setGeometry((page_width - generating_icon_size) // 2,
+                                         int(page_height * 0.16), generating_icon_size, generating_icon_size)
         self.generating_text.setGeometry(0, int(page_height * 0.44), page_width, 40)
         self.generating_counter.setGeometry(0, int(page_height * 0.44) + 42, page_width, 26)
-        self.generating_bar.setGeometry(90, page_height - 108, page_width - 180, 3)
+        self.generating_bar.setGeometry(60, page_height - 74, page_width - 120, 3)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1649,27 +1788,56 @@ class mode_select_window(glass_window_base):
         page_fade_group.start()
 
     def start_generation(self):
+        # 出题丢给后台线程，界面只盯 state 文件，进度条照跑不误
         self.generated_questions = []
         self.generated_count = 0
+        self.generation_clock = QElapsedTimer()
+        self.generation_clock.start()
         self.generating_text.setText('正在生成关卡')
         self.generating_counter.setText('0 / ' + str(question_count))
+        clear_level_transfer_files()
+        self.generation_thread = question_generation_thread(
+            self.selected_difficulty, self.selected_operation, question_count, question_generate_total_limit_ms,
+        )
+        self.generation_thread.start()
         self.level_timer.start()
 
-    def build_one_question(self):
-        try:
-            question = build_question(self.selected_difficulty, self.selected_operation)
-        except RuntimeError as error:
-            self.level_timer.stop()
-            self.generating_text.setText('生成失败：' + str(error))
-            print('[Select/LEVEL|ED] 生成失败:', error)
+    def poll_generation_state(self):
+        # 只读中转文件：running 就刷数字，done 就把 topic 里的题目取回来，failed 就提示换组合
+        state = read_json_file(level_state_path)
+        if state is None:
             return
-        self.generated_questions.append(question)
-        self.generated_count += 1
-        self.generating_counter.setText(str(self.generated_count) + ' / ' + str(question_count))
-        if self.generated_count >= question_count:
+        done_count = state.get('done', 0)
+        total_count = state.get('total', question_count)
+        self.generating_counter.setText(str(done_count) + ' / ' + str(total_count))
+        status = state.get('status', '')
+        if status == 'done':
             self.level_timer.stop()
+            topic = read_json_file(level_topic_path)
+            questions = topic.get('questions', []) if topic else []
+            if len(questions) < total_count:
+                self.generating_text.setText('读题目文件失败，请重试')
+                print('[Select/LEVEL|ED] topic 文件题目不够:', len(questions))
+                return
+            self.generated_questions = questions
+            self.generated_count = total_count
             self.generating_text.setText('关卡已生成')
             QTimer.singleShot(360, self.finish_generation)
+            return
+        if status in ('failed', 'stopped'):
+            self.level_timer.stop()
+            message = state.get('message') or '这组配置太难随机，换个运算组合试试'
+            self.generating_text.setText(message)
+            print('[Select/LEVEL|ED] 生成结束:', status, message)
+
+    def stop_generation_thread(self):
+        thread = getattr(self, 'generation_thread', None)
+        if thread is not None and thread.is_alive():
+            thread.stop_requested = True
+
+    def closeEvent(self, event):
+        self.stop_generation_thread()
+        super().closeEvent(event)
 
     def finish_generation(self):
         self.level_payload = {
@@ -1821,6 +1989,172 @@ class game_window(glass_window_base):
         self.hint_label.setStyleSheet('color: rgba(70, 88, 116, 180); background: transparent;')
         self.hint_label.setGeometry(0, 584, page_width, 26)
         self.hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.build_feedback_page(page)
+
+    # ---------- 判题结果层 ----------
+    def build_feedback_page(self, parent_page):
+        # 判定之后盖在题目页上面的一层：中间一个大勾 / 大叉，下面一句结论
+        page_width = parent_page.width()
+        page_height = parent_page.height()
+        self.feedback_page = QWidget(parent_page)
+        self.feedback_page.setGeometry(0, 0, page_width, page_height)
+        self.feedback_page.hide()
+
+        icon_top = int(page_height * 0.22)
+        self.feedback_icon = QLabel(self.feedback_page)
+        self.feedback_icon.setGeometry((page_width - feedback_icon_size) // 2, icon_top, feedback_icon_size, feedback_icon_size)
+        self.feedback_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.feedback_icon_effect = QGraphicsOpacityEffect(self.feedback_icon)
+        self.feedback_icon_effect.setOpacity(0.0)
+        self.feedback_icon.setGraphicsEffect(self.feedback_icon_effect)
+
+        self.feedback_label = QLabel('恭喜你答对了', self.feedback_page)
+        self.feedback_label.setGeometry(0, icon_top + feedback_icon_size + 20, page_width, 56)
+        self.feedback_label.setFont(make_font(31, True))
+        self.feedback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.feedback_label.setStyleSheet('color: rgba(38, 150, 100, 245); background: transparent;')
+        self.feedback_label_effect = QGraphicsOpacityEffect(self.feedback_label)
+        self.feedback_label_effect.setOpacity(0.0)
+        self.feedback_label.setGraphicsEffect(self.feedback_label_effect)
+
+        # 勾和叉先画好缓存着，判定的时候直接换图，不要再临时画
+        self.check_pixmap = self.make_feedback_pixmap('check')
+        self.cross_pixmap = self.make_feedback_pixmap('cross')
+
+    def make_feedback_pixmap(self, kind):
+        # 自己把勾 / 叉画成一张透明底图片：绿色勾、红色叉，不带外面一圈底色
+        pixmap = QPixmap(feedback_icon_size, feedback_icon_size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        icon_path = QPainterPath()
+        size = float(feedback_icon_size)
+        if kind == 'check':
+            pen_color = QColor(38, 168, 104, 245)
+            icon_path.moveTo(size * 0.18, size * 0.54)
+            icon_path.lineTo(size * 0.41, size * 0.77)
+            icon_path.lineTo(size * 0.82, size * 0.26)
+            pen_width = size * 0.12
+        else:
+            pen_color = QColor(216, 74, 74, 245)
+            icon_path.moveTo(size * 0.24, size * 0.24)
+            icon_path.lineTo(size * 0.76, size * 0.76)
+            icon_path.moveTo(size * 0.76, size * 0.24)
+            icon_path.lineTo(size * 0.24, size * 0.76)
+            pen_width = size * 0.11
+        icon_pen = QPen(pen_color, pen_width)
+        icon_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        icon_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(icon_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(icon_path)
+        painter.end()
+        return pixmap
+
+    def play_answer_exit(self, next_step):
+        # 判定之后先把现有内容整排向右弹走（连同透明度降到 0），旧画面不会牵在那儿
+        exit_group = QParallelAnimationGroup(self)
+        exit_duration = 240
+        targets = []
+        for item in self.animated_items:
+            targets.append((item['widget'], item['effect'], 1.0))
+        for tile in self.number_tiles:
+            tile_effect = self.number_tile_effects.get(id(tile))
+            if tile_effect is not None:
+                targets.append((tile, tile_effect, tile_effect.opacity()))
+        for widget, effect, start_opacity in targets:
+            current_position = widget.pos()
+            move_animation = QPropertyAnimation(widget, b'pos', self)
+            move_animation.setDuration(exit_duration)
+            move_animation.setStartValue(current_position)
+            move_animation.setEndValue(current_position + QPoint(feedback_slide_offset, 0))
+            move_animation.setEasingCurve(QEasingCurve.Type.InCubic)
+            fade_animation = QPropertyAnimation(effect, b'opacity', self)
+            fade_animation.setDuration(exit_duration)
+            fade_animation.setStartValue(start_opacity)
+            fade_animation.setEndValue(0.0)
+            exit_group.addAnimation(move_animation)
+            exit_group.addAnimation(fade_animation)
+        self.hint_label.hide()
+        exit_group.finished.connect(next_step)
+        self.answer_exit_group = exit_group
+        exit_group.start()
+
+    def show_answer_feedback(self, status):
+        # 答对给绿勾 + 恭喜你答对了；答错 / 超时给红叉 + 不好意思你答错了
+        is_right = (status == 'right')
+        self.feedback_icon.setPixmap(self.check_pixmap if is_right else self.cross_pixmap)
+        if is_right:
+            self.feedback_label.setText('恭喜你答对了')
+            self.feedback_label.setStyleSheet('color: rgba(38, 150, 100, 245); background: transparent;')
+        elif status == 'timeout':
+            self.feedback_label.setText('时间到了，这题算错')
+            self.feedback_label.setStyleSheet('color: rgba(216, 74, 74, 245); background: transparent;')
+        else:
+            self.feedback_label.setText('不好意思你答错了')
+            self.feedback_label.setStyleSheet('color: rgba(216, 74, 74, 245); background: transparent;')
+
+        self.feedback_page.show()
+        self.feedback_page.raise_()
+        icon_final = self.feedback_icon.pos()
+        label_final = self.feedback_label.pos()
+        start_offset = QPoint(-90, 0)
+        enter_group = QParallelAnimationGroup(self)
+        for widget, effect, final_position in (
+            (self.feedback_icon, self.feedback_icon_effect, icon_final),
+            (self.feedback_label, self.feedback_label_effect, label_final),
+        ):
+            widget.move(final_position + start_offset)
+            effect.setOpacity(0.0)
+            move_animation = QPropertyAnimation(widget, b'pos', self)
+            move_animation.setDuration(260)
+            move_animation.setStartValue(final_position + start_offset)
+            move_animation.setEndValue(final_position)
+            move_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+            fade_animation = QPropertyAnimation(effect, b'opacity', self)
+            fade_animation.setDuration(260)
+            fade_animation.setStartValue(0.0)
+            fade_animation.setEndValue(1.0)
+            enter_group.addAnimation(move_animation)
+            enter_group.addAnimation(fade_animation)
+        enter_group.finished.connect(lambda: QTimer.singleShot(feedback_hold_ms, self.play_feedback_exit))
+        self.feedback_enter_group = enter_group
+        enter_group.start()
+
+    def play_feedback_exit(self):
+        # 结论看完再向左滑走，滑干净了才轮到下一题滑回来
+        exit_group = QParallelAnimationGroup(self)
+        for widget, effect in ((self.feedback_icon, self.feedback_icon_effect), (self.feedback_label, self.feedback_label_effect)):
+            current_position = widget.pos()
+            move_animation = QPropertyAnimation(widget, b'pos', self)
+            move_animation.setDuration(220)
+            move_animation.setStartValue(current_position)
+            move_animation.setEndValue(current_position + QPoint(-feedback_slide_offset - 40, 0))
+            move_animation.setEasingCurve(QEasingCurve.Type.InCubic)
+            fade_animation = QPropertyAnimation(effect, b'opacity', self)
+            fade_animation.setDuration(220)
+            fade_animation.setStartValue(effect.opacity())
+            fade_animation.setEndValue(0.0)
+            exit_group.addAnimation(move_animation)
+            exit_group.addAnimation(fade_animation)
+        exit_group.finished.connect(self.finish_answer_feedback)
+        self.feedback_exit_group = exit_group
+        exit_group.start()
+
+    def finish_answer_feedback(self):
+        self.feedback_page.hide()
+        self.resume_question()
+
+    def resume_question(self):
+        # 结论层收掉了：要么进成绩页，要么下一题整页从左往右滑回来
+        self.hint_label.show()
+        if self.current_index >= len(self.questions):
+            self.show_score_page()
+            return
+        self.begin_question()
+        self.slide_in_items(self.animated_items, 0, 280, 26)
+        self.slide_in_number_tiles()
 
     # ---------- 数字格子的补位 ----------
     def number_slot_position(self, slot_index):
@@ -2079,18 +2413,19 @@ class game_window(glass_window_base):
     def finish_question(self, status, note):
         self.tick_timer.stop()
         elapsed_time = self.question_clock.elapsed() / 1000.0
+        if status == 'wrong':
+            # 答错不算过关：不记成绩、题号不动，过完判题动画还滑回这道题重答，计时重置回五分钟
+            self.play_answer_exit(lambda: self.show_answer_feedback(status))
+            return
         self.results.append({
             'index': self.current_index + 1,
             'status': status,
             'time': elapsed_time,
             'expression': self.expression_panel.expression_text(),
         })
-        self.show_hint(note, status != 'right')
         self.current_index += 1
-        if self.current_index >= len(self.questions):
-            QTimer.singleShot(520, self.show_score_page)
-            return
-        QTimer.singleShot(520, self.begin_question)
+        # 判定不靠一句提示语：旧内容向右弹走 → 勾 / 叉 + 结论 → 向左滑走 → 下一题从左边滑回来
+        self.play_answer_exit(lambda: self.show_answer_feedback(status))
 
     def show_score_page(self):
         right_count = sum(1 for result in self.results if result['status'] == 'right')

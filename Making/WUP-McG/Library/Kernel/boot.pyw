@@ -1,5 +1,9 @@
 import os
 import sys
+
+# 不许在项目里落 __pycache__：后面 import 的模块都不写 .pyc
+sys.dont_write_bytecode = True
+
 import ctypes
 import shutil
 import subprocess
