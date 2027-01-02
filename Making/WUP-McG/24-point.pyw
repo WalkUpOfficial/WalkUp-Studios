@@ -13,6 +13,15 @@ temp_package_path = os.path.join(temp_directory, 'PyQt6')
 kernel_package_path = os.path.join(temp_directory, 'Kernel')
 package_directory = temp_package_path if os.path.isdir(temp_package_path) else kernel_package_path
 
+# 崩溃现场记录：拖块时要是直接把解释器带崩了，crash.log 里会留下出事的调用栈
+import faulthandler
+crash_log_file = None
+try:
+    crash_log_file = open(os.path.join(temp_directory, 'crash.log'), 'a', encoding='utf-8')
+    faulthandler.enable(file=crash_log_file, all_threads=True)
+except Exception:
+    crash_log_file = None
+
 def use_qt_package():
     package_spec = importlib.util.spec_from_file_location('PyQt6', os.path.join(package_directory, '__init__.py'), submodule_search_locations=[package_directory])
     package_module = importlib.util.module_from_spec(package_spec)
@@ -76,6 +85,7 @@ import ast
 import json
 import random
 import itertools
+import traceback
 from fractions import Fraction
 
 from PyQt6.QtWidgets import *
@@ -103,6 +113,11 @@ icon_paths = {
     'title': window_config['icon']['title'],
     'info': window_config['icon']['info icon'],
 }
+
+# 窗口底图：原生亚克力在无边框透明窗上按整块矩形铺、不认圆角裁剪，怎么调都会糊出一层白，
+# 所以改成自己贴一张花卉底图，圆角是真的圆角、外面真的透，不再依赖系统合成
+glass_background_path = os.path.join(project_directory, 'assets', '24-point', 'window_background.png')
+use_acrylic_glass = False
 
 # ========== 配置 : 出题 ==========
 question_count = 10
@@ -325,7 +340,18 @@ def evaluate_expression(expression_text):
     return value, used_values
 
 # ========== 液态玻璃 : 原生模糊 + 底座 ==========
-panel_margin = 22
+glass_debug_path = os.path.join(temp_directory, 'glass_debug.log')
+
+def write_glass_debug(text):
+    try:
+        with open(glass_debug_path, 'a', encoding='utf-8') as debug_file:
+            debug_file.write(text + '\n')
+    except OSError:
+        pass
+
+# 窗口本身就是那块玻璃，外面一圈留白必须为 0：
+# 原生亚克力模糊是按整个窗口矩形铺的，不认 SetWindowRgn，留出边距就会变成一圈奶白底
+panel_margin = 0
 panel_radius = 28
 
 def make_font(pixel_size, bold=False):
@@ -371,7 +397,7 @@ accent_enable_acrylic_blur = 4
 accent_enable_blur_behind = 3
 window_composition_attribute_accent_policy = 19
 
-def enable_native_blur(window_handle, tint_color=0x8CF4F8FF):
+def enable_native_blur(window_handle, tint_color=0x33F4F8FF):
     # 交给 DWM / 显卡合成器去做真正的背景模糊，而不是我们抓屏自己糊
     user32 = ctypes.windll.user32
     set_composition_attribute = getattr(user32, 'SetWindowCompositionAttribute', None)
@@ -398,6 +424,10 @@ class glass_window_base(QWidget):
         self.background_snapshot = None
         self.window_drag_offset = None
         self.closing = False
+        self.glass_background_pixmap = None
+        if not use_acrylic_glass and os.path.isfile(glass_background_path):
+            loaded_pixmap = QPixmap(glass_background_path)
+            self.glass_background_pixmap = None if loaded_pixmap.isNull() else loaded_pixmap
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle(title_text)
@@ -437,7 +467,23 @@ class glass_window_base(QWidget):
         self.background_snapshot = None if grabbed.isNull() else grabbed
 
     def attach_native_blur(self):
-        self.native_blur_active = enable_native_blur(int(self.winId()))
+        if not use_acrylic_glass:
+            self.native_blur_active = False
+            write_glass_debug(
+                '底图模式=' + ('有图' if self.glass_background_pixmap is not None else '没读到图') +
+                ' 窗口尺寸=' + str(self.width()) + 'x' + str(self.height()) +
+                ' DPR=' + str(self.devicePixelRatioF())
+            )
+            return
+        window_handle = int(self.winId())
+        self.native_blur_active = enable_native_blur(window_handle)
+        # 记一笔：玻璃到底用了哪条路（原生亚克力 / 兜底自己糊 / 兜底纯色），排查白底时看这个
+        write_glass_debug(
+            '原生模糊=' + str(self.native_blur_active) +
+            ' 窗口尺寸=' + str(self.width()) + 'x' + str(self.height()) +
+            ' 背景快照=' + ('有' if self.background_snapshot is not None else '无') +
+            ' DPR=' + str(self.devicePixelRatioF())
+        )
 
     def apply_window_region(self):
         # 只保留圆角玻璃那一块露出来，窗口其余地方彻底透明：
@@ -481,17 +527,41 @@ class glass_window_base(QWidget):
         glass_path.addRoundedRect(panel_rect, panel_radius, panel_radius)
 
         painter.setPen(Qt.PenStyle.NoPen)
-        for layer in range(14):
-            spread = 3.0 + layer * 1.8
-            layer_alpha = int(30 * (1.0 - layer / 14.0))
-            painter.setBrush(QColor(12, 22, 44, layer_alpha))
-            shadow_rect = panel_rect.adjusted(-spread, -spread + 5.0, spread, spread + 8.0)
-            painter.drawRoundedRect(shadow_rect, panel_radius + spread, panel_radius + spread)
+        if panel_margin > 0:
+            # 只有窗口外面留了边距才需要自己画投影；留白为 0 时投影会被窗口裁掉，白费
+            for layer in range(14):
+                spread = 3.0 + layer * 1.8
+                layer_alpha = int(30 * (1.0 - layer / 14.0))
+                painter.setBrush(QColor(12, 22, 44, layer_alpha))
+                shadow_rect = panel_rect.adjusted(-spread, -spread + 5.0, spread, spread + 8.0)
+                painter.drawRoundedRect(shadow_rect, panel_radius + spread, panel_radius + spread)
 
         painter.setClipPath(glass_path)
-        if self.native_blur_active:
+        if self.glass_background_pixmap is not None:
+            # 贴底图：按“铺满裁切”缩放，保证不变形、不留空
+            target_width = max(1, int(panel_rect.width()))
+            target_height = max(1, int(panel_rect.height()))
+            source_pixmap = self.glass_background_pixmap
+            scale_ratio = max(target_width / source_pixmap.width(), target_height / source_pixmap.height())
+            scaled_pixmap = source_pixmap.scaled(
+                max(1, int(source_pixmap.width() * scale_ratio)),
+                max(1, int(source_pixmap.height() * scale_ratio)),
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            offset_x = max(0, (scaled_pixmap.width() - target_width) // 2)
+            offset_y = max(0, (scaled_pixmap.height() - target_height) // 2)
+            painter.drawPixmap(
+                int(panel_rect.x()), int(panel_rect.y()), scaled_pixmap,
+                offset_x, offset_y, target_width, target_height,
+            )
+            # 底图上再压一层薄乳白，字压在上面才看得清
+            painter.fillPath(glass_path, QColor(255, 255, 255, 118))
+            paint_mode = '花卉底图'
+        elif self.native_blur_active:
             # 原生模糊已经在窗后面糊好了，这里只补一层极薄的乳白和方向光，保持透
-            painter.fillPath(glass_path, QColor(255, 255, 255, 20))
+            painter.fillPath(glass_path, QColor(255, 255, 255, 6))
+            paint_mode = '原生亚克力'
         else:
             blurred = blur_pixmap(self.background_snapshot, int(panel_rect.width()), int(panel_rect.height()), 12)
             if blurred is not None:
@@ -500,14 +570,20 @@ class glass_window_base(QWidget):
                     int(panel_rect.width()), int(panel_rect.height()),
                     blurred,
                 )
+                paint_mode = '自己糊的快照'
             else:
-                painter.fillRect(panel_rect, QColor(214, 228, 248))
-            painter.fillPath(glass_path, QColor(255, 255, 255, 52))
+                # 连快照都没有就只铺一层薄乳白，绝对不能铺不透明底色，不然整扇窗看着就是一坨白
+                painter.fillRect(panel_rect, QColor(255, 255, 255, 60))
+                paint_mode = '什么底都没有只剩薄乳白'
+            painter.fillPath(glass_path, QColor(255, 255, 255, 40))
+        if not getattr(self, 'glass_paint_logged', False):
+            self.glass_paint_logged = True
+            write_glass_debug('玻璃实际画法=' + paint_mode)
 
         sheen = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.bottom())
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 54))
-        sheen.setColorAt(0.40, QColor(255, 255, 255, 8))
-        sheen.setColorAt(1.0, QColor(196, 220, 255, 32))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 34))
+        sheen.setColorAt(0.40, QColor(255, 255, 255, 5))
+        sheen.setColorAt(1.0, QColor(196, 220, 255, 18))
         painter.fillPath(glass_path, sheen)
 
         bubble = QRadialGradient(
@@ -515,7 +591,7 @@ class glass_window_base(QWidget):
             panel_rect.top() + panel_rect.height() * 0.08,
             panel_rect.width() * 0.44,
         )
-        bubble.setColorAt(0.0, QColor(255, 255, 255, 34))
+        bubble.setColorAt(0.0, QColor(255, 255, 255, 18))
         bubble.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.fillPath(glass_path, bubble)
 
@@ -843,13 +919,19 @@ class drag_tile(QWidget):
         self.text = text
         self.used = False
         self.drag_start_position = None
+        self.drag_in_progress = False
+        self.active_drag = None
+        self.active_drag_pixmap = None
         self.hover_progress = 0.0
         self.drop_handler = None
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setFont(make_font(pixel_size, True))
         self.setToolTip('按住拖到上面的算式框里')
         if self.kind == 'number':
-            tile_registry[id(self)] = self
+            tile_key = id(self)
+            tile_registry[tile_key] = self
+            # 控件被销毁（关窗 / 换界面）就把登记表里的这条清掉，别留着指向已删控件的死引用
+            self.destroyed.connect(lambda *_: tile_registry.pop(tile_key, None))
         self.hover_animation = QVariantAnimation(self)
         self.hover_animation.setDuration(160)
         self.hover_animation.valueChanged.connect(self.update_hover_progress)
@@ -885,6 +967,9 @@ class drag_tile(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self.drag_in_progress:
+            # 拖动已经在跑了，这时再起一个拖拽就是嵌套，会直接把程序带崩
+            return
         if self.used or self.drag_start_position is None:
             super().mouseMoveEvent(event)
             return
@@ -896,37 +981,60 @@ class drag_tile(QWidget):
         super().mouseMoveEvent(event)
 
     def grab_transparent_pixmap(self):
-        # 拖动时跟着鼠标的那张小图：底子必须是透明的，不然会带一块黑底
+        # 拖动时跟着鼠标的那张小图：底子必须是透明的，不然会带一块黑底 / 白底
+        # 这里是照着 paintEvent 自己画一遍，不走 self.render()：带透明效果层的控件再被 render 容易出事
         device_ratio = self.devicePixelRatioF()
         pixmap = QPixmap(int(self.width() * device_ratio), int(self.height() * device_ratio))
         pixmap.setDevicePixelRatio(device_ratio)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        self.render(painter, QPoint(0, 0), self.rect())
+        face_rect = QRectF(QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0))
+        paint_glass_face(painter, face_rect, 0.0, max(0.55, self.hover_progress), chip_radius)
+        painter.setFont(self.font())
+        painter.setPen(text_dark)
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.text)
         painter.end()
         return pixmap
 
     def start_drag(self):
-        drag = QDrag(self)
-        payload = json.dumps({
-            'kind': self.kind,
-            'text': self.text,
-            'tile': id(self) if self.kind == 'number' else 0,
-        })
-        mime_data = QMimeData()
-        mime_data.setData(token_mime_type, payload.encode('utf-8'))
-        drag.setMimeData(mime_data)
-        dragged_pixmap = self.grab_transparent_pixmap()
-        drag.setPixmap(dragged_pixmap)
-        drag.setHotSpot(self.rect().center())
-        allowed_action = Qt.DropAction.MoveAction if self.kind == 'number' else Qt.DropAction.CopyAction
-        result_action = drag.exec(allowed_action)
+        if self.drag_in_progress:
+            return
+        self.drag_in_progress = True
+        drag = None
+        try:
+            drag = QDrag(self)
+            payload = json.dumps({
+                'kind': self.kind,
+                'text': self.text,
+                'tile': id(self) if self.kind == 'number' else 0,
+            })
+            mime_data = QMimeData()
+            mime_data.setData(token_mime_type, payload.encode('utf-8'))
+            drag.setMimeData(mime_data)
+            dragged_pixmap = self.grab_transparent_pixmap()
+            drag.setPixmap(dragged_pixmap)
+            drag.setHotSpot(self.rect().center())
+            # 拖拽对象和光标图在 exec 期间必须有人拿着，否则可能被回收掉
+            self.active_drag = drag
+            self.active_drag_pixmap = dragged_pixmap
+            allowed_action = Qt.DropAction.MoveAction if self.kind == 'number' else Qt.DropAction.CopyAction
+            result_action = drag.exec(allowed_action)
+        except Exception:
+            write_glass_debug('[拖拽/ERR] ' + traceback.format_exc())
+            result_action = Qt.DropAction.IgnoreAction
+        finally:
+            self.drag_in_progress = False
+            self.active_drag = None
+            self.active_drag_pixmap = None
         if self.kind == 'number' and result_action == Qt.DropAction.MoveAction:
-            if self.drop_handler is not None:
-                self.drop_handler(self)
-            else:
-                self.set_used(True)
+            try:
+                if self.drop_handler is not None:
+                    self.drop_handler(self)
+                else:
+                    self.set_used(True)
+            except Exception:
+                write_glass_debug('[拖拽消费/ERR] ' + traceback.format_exc())
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -969,10 +1077,14 @@ class expression_box(QWidget):
         tile = tile_registry.get(token['tile'])
         if tile is None:
             return
-        if notify and self.token_released_callback is not None:
-            self.token_released_callback(tile)
-        else:
-            tile.set_used(False)
+        try:
+            if notify and self.token_released_callback is not None:
+                self.token_released_callback(tile)
+            else:
+                tile.set_used(False)
+        except RuntimeError:
+            # 控件已经被销毁（换题 / 关窗之后残留的引用），把登记表里的死引用清掉就行
+            tile_registry.pop(token['tile'], None)
 
     def append_token(self, kind, text, tile_id):
         self.tokens.append({'kind': kind, 'text': text, 'tile': tile_id})
@@ -1456,14 +1568,19 @@ class game_window(glass_window_base):
         self.target_label = QLabel('目标 ' + str(target_value), page)
         self.target_label.setFont(make_font(15, False))
         self.target_label.setStyleSheet('color: rgba(46, 62, 88, 190); background: transparent;')
-        self.target_label.setGeometry(page_width - 348, 22, 300, 26)
+        self.target_label.setGeometry(page_width - 400, 22, 320, 26)
         self.target_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         self.time_label = QLabel('剩余 30.0 秒', page)
         self.time_label.setFont(make_font(15, True))
         self.time_label.setStyleSheet('color: rgba(52, 110, 226, 230); background: transparent;')
-        self.time_label.setGeometry(page_width - 348, 50, 300, 24)
+        self.time_label.setGeometry(page_width - 400, 50, 320, 24)
         self.time_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        # 右上角关闭键：跟选择窗同款小圆片，点了先淡出再关
+        self.question_close_chip = glass_chip('×', page, 18, False)
+        self.question_close_chip.setGeometry(page_width - 46, 14, 34, 34)
+        self.question_close_chip.set_click_callback(lambda _text: self.fade_out_and_close())
 
         self.time_bar = thin_time_bar(page)
         self.time_bar.setGeometry(48, 82, page_width - 96, 4)
@@ -1544,7 +1661,9 @@ class game_window(glass_window_base):
             else:
                 tile.hide()
                 tile.set_used(False)
-                self.number_tile_effects[id(tile)].setOpacity(0.0)
+                tile_effect = self.number_tile_effects.get(id(tile))
+                if tile_effect is not None:
+                    tile_effect.setOpacity(0.0)
 
     def place_number_tiles_instantly(self):
         # 一题刚开始：数字按顺序摆回格子里，不留空
@@ -1553,7 +1672,9 @@ class game_window(glass_window_base):
             tile.move(self.number_slot_position(order_index))
             tile.set_used(False)
             tile.show()
-            self.number_tile_effects[id(tile)].setOpacity(1.0)
+            tile_effect = self.number_tile_effects.get(id(tile))
+            if tile_effect is not None:
+                tile_effect.setOpacity(1.0)
 
     def move_tile_with_slide(self, tile, target_position, delay=0, duration=240):
         slide_animation = QPropertyAnimation(tile, b'pos', self)
@@ -1564,7 +1685,10 @@ class game_window(glass_window_base):
         QTimer.singleShot(delay, slide_animation.start)
 
     def fade_tile_out(self, tile, duration=180):
-        effect = self.number_tile_effects[id(tile)]
+        effect = self.number_tile_effects.get(id(tile))
+        if effect is None:
+            tile.hide()
+            return
         fade_animation = QPropertyAnimation(effect, b'opacity', self)
         fade_animation.setDuration(duration)
         fade_animation.setStartValue(effect.opacity())
@@ -1575,7 +1699,10 @@ class game_window(glass_window_base):
         self.tile_fade_animation = fade_animation
 
     def fade_tile_in(self, tile, duration=200):
-        effect = self.number_tile_effects[id(tile)]
+        effect = self.number_tile_effects.get(id(tile))
+        if effect is None:
+            tile.show()
+            return
         fade_animation = QPropertyAnimation(effect, b'opacity', self)
         fade_animation.setDuration(duration)
         fade_animation.setStartValue(0.0)
@@ -1605,7 +1732,9 @@ class game_window(glass_window_base):
         tile.show()
         target_position = self.number_slot_position(slot_index)
         tile.move(target_position + QPoint(0, 18))
-        self.number_tile_effects[id(tile)].setOpacity(0.0)
+        tile_effect = self.number_tile_effects.get(id(tile))
+        if tile_effect is not None:
+            tile_effect.setOpacity(0.0)
         self.move_tile_with_slide(tile, target_position, 0)
         self.fade_tile_in(tile)
 
@@ -1613,14 +1742,17 @@ class game_window(glass_window_base):
         for order_index, tile in enumerate(self.number_tiles):
             final_position = self.number_slot_position(order_index)
             tile.move(final_position + QPoint(-70, 0))
-            self.number_tile_effects[id(tile)].setOpacity(0.0)
+            tile_effect = self.number_tile_effects.get(id(tile))
+            if tile_effect is None:
+                continue
+            tile_effect.setOpacity(0.0)
             slide_group = QParallelAnimationGroup(self)
             move_animation = QPropertyAnimation(tile, b'pos', self)
             move_animation.setDuration(300)
             move_animation.setStartValue(final_position + QPoint(-70, 0))
             move_animation.setEndValue(final_position)
             move_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-            fade_animation = QPropertyAnimation(self.number_tile_effects[id(tile)], b'opacity', self)
+            fade_animation = QPropertyAnimation(tile_effect, b'opacity', self)
             fade_animation.setDuration(300)
             fade_animation.setStartValue(0.0)
             fade_animation.setEndValue(1.0)
@@ -1710,7 +1842,9 @@ class game_window(glass_window_base):
             tile.set_used(False)
             tile.show()
             tile.move(self.number_slot_position(order_index))
-            self.number_tile_effects[id(tile)].setOpacity(1.0)
+            tile_effect = self.number_tile_effects.get(id(tile))
+            if tile_effect is not None:
+                tile_effect.setOpacity(1.0)
         self.question_clock.start()
         self.time_bar.set_remaining_ratio(1.0)
         self.time_label.setText('剩余 ' + ('%.1f' % question_time_limit) + ' 秒')
@@ -1874,8 +2008,17 @@ def run_autotest():
     def step_consume():
         save_screenshot('autotest_question.png')
         write_autotest_report('[自检/ED] ' + describe_window_region(window))
+        write_autotest_report('[自检/ED] 原生模糊挂上没: ' + str(window.native_blur_active) +
+                              '，窗口留白: ' + str(panel_margin))
         write_autotest_report('[自检/ED] 当前第 ' + str(window.current_index + 1) + ' 题，算式框内容: "' + window.expression_panel.expression_text() + '"')
         write_autotest_report('[自检/ED] 出题后的格子顺序: ' + ','.join(tile.text for tile in window.number_tiles))
+        # 拖动时光标跟着的那张小图也验一下：四角必须是全透明，拖起来才不会带一块黑底 / 白底
+        drag_pixmap = window.number_tiles[0].grab_transparent_pixmap()
+        drag_pixmap.save(os.path.join(temp_directory, 'autotest_dragpix.png'))
+        write_autotest_report(
+            '[自检/ED] 拖动光标图 ' + str(drag_pixmap.width()) + 'x' + str(drag_pixmap.height()) +
+            ' 左上角 alpha=' + str(drag_pixmap.toImage().pixelColor(1, 1).alpha())
+        )
         first_tile = window.number_tiles[0]
         window.expression_panel.append_token('number', first_tile.text, id(first_tile))
         window.consume_number_tile(first_tile)
